@@ -1,6 +1,6 @@
 """
-FIFA 11 Discord Rich Presence - system tray utility (Windows)
-Requires: pypresence, psutil, pystray, pillow  (tkinter ships with Python)
+FIFA 11 Discord Rich Presence - taskbar utility (Windows)
+Requires: pypresence, psutil, pillow  (tkinter ships with Python)
 """
 
 # ---------------------------------------------------------------------------
@@ -40,10 +40,10 @@ THEME = {
     "font_size_small": 8,
     "font_size_title": 11,
 
-    # Tray icon (generated with Pillow when no icon.ico is found)
-    "tray_icon_bg":   "#1f1f1f",
-    "tray_icon_fg":   "#ffffff",
-    "tray_icon_text": "11",
+    # App icon (generated with Pillow when no icon.ico is found)
+    "icon_bg":        "#1f1f1f",
+    "icon_fg":        "#ffffff",
+    "icon_text":      "11",
 }
 
 # ---------------------------------------------------------------------------
@@ -56,7 +56,13 @@ CONFIG = {
     "SMALL_IMAGE_KEY":      "ball",
     "SMALL_IMAGE_TEXT":     "Playing",
     "DETAILS":              "Exhibition Match",
-    "STATE":                "FC Barcelona vs Real Madrid",
+    "STATE":                "FC Barcelona vs Real Madrid",   # used when the scoreboard is off
+
+    # Match scoreboard defaults (State line becomes e.g. "BAR 1-0 RMA, 1st Half")
+    "HOME_TEAM":            "BAR",
+    "AWAY_TEAM":            "RMA",
+    "PERIODS":              ["Pre-Match", "1st Half", "Half Time", "2nd Half",
+                             "Extra Time", "Penalties", "Full Time"],
 
     # Process names used by Auto-detect (case-insensitive).
     # FIFA 11 full game is fifa.exe. The demo executable names below are
@@ -66,20 +72,34 @@ CONFIG = {
 
     "ICON_FILE":            "icon.ico",   # optional, placed next to the .exe
     "CONFIG_FILE":          "config.json",
+
+    # Auto score (reads the game's memory, read-only). FIFA 11 has no public API,
+    # so these addresses must be found once with Cheat Engine and then set either
+    # here or (easier, no rebuild) under "memory" in config.json. Format:
+    #   {"base_offset": "0x1A2B3C", "offsets": [], "size": 4}
+    # value = read(...read(fifa.exe + base_offset) + offsets[0]...) + offsets[-1])
+    "MEMORY": {
+        "home_score": None,
+        "away_score": None,
+        # Optional: a value that is non-zero only while a match is being played.
+        # When set, the presence shows "Main Menu" automatically outside matches.
+        "in_match": None,
+    },
 }
 
 import asyncio
+import ctypes
 import json
 import os
-import queue
 import sys
 import threading
 import time
 import tkinter as tk
 
 import psutil
-import pystray
 from PIL import Image, ImageDraw, ImageFont, ImageTk
+from ctypes import wintypes
+
 from pypresence import Presence
 
 
@@ -102,6 +122,16 @@ DEFAULTS = {
     "large_text":       CONFIG["LARGE_IMAGE_TEXT"],
     "small_image":      CONFIG["SMALL_IMAGE_KEY"],
     "small_text":       CONFIG["SMALL_IMAGE_TEXT"],
+    "match_mode":       True,
+    "auto_score":       False,
+    "auto_menu":        True,
+    "home_team":        CONFIG["HOME_TEAM"],
+    "away_team":        CONFIG["AWAY_TEAM"],
+    "home_score":       "0",
+    "away_score":       "0",
+    "period":           "1st Half",
+    "pen_home":         "0",
+    "pen_away":         "0",
     "show_timer":       True,
     "auto_detect":      True,
     "include_demo":     True,
@@ -124,11 +154,51 @@ def load_settings():
 
 
 def save_settings(data):
+    out = dict(data)
+    memory = {"home_score": None, "away_score": None, "in_match": None}
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            old = json.load(f)
+        if isinstance(old.get("memory"), dict):
+            memory = old["memory"]
+    except (OSError, ValueError):
+        pass
+    out["memory"] = memory
     try:
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+            json.dump(out, f, indent=2)
     except OSError:
         pass
+
+
+def _to_int(v):
+    return int(v, 0) if isinstance(v, str) else int(v)
+
+
+def norm_spec(spec):
+    if not isinstance(spec, dict):
+        return None
+    try:
+        size = int(spec.get("size", 4))
+        return {
+            "base_offset": _to_int(spec["base_offset"]),
+            "offsets": [_to_int(o) for o in spec.get("offsets", [])],
+            "size": size if size in (1, 2, 4) else 4,
+        }
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+def load_memory_specs():
+    merged = dict(CONFIG["MEMORY"])
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if isinstance(saved.get("memory"), dict):
+            merged.update(saved["memory"])
+    except (OSError, ValueError):
+        pass
+    return {k: norm_spec(merged.get(k)) for k in ("home_score", "away_score", "in_match")}
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +211,7 @@ def make_icon(size=64):
             return Image.open(path).convert("RGBA").resize((size, size))
         except Exception:
             pass
-    img = Image.new("RGBA", (size, size), THEME["tray_icon_bg"])
+    img = Image.new("RGBA", (size, size), THEME["icon_bg"])
     d = ImageDraw.Draw(img)
     font = None
     for name in ("segoeuib.ttf", "arialbd.ttf", "arial.ttf"):
@@ -152,11 +222,11 @@ def make_icon(size=64):
             continue
     if font is None:
         font = ImageFont.load_default()
-    text = THEME["tray_icon_text"]
+    text = THEME["icon_text"]
     box = d.textbbox((0, 0), text, font=font)
     w, h = box[2] - box[0], box[3] - box[1]
     d.text(((size - w) / 2 - box[0], (size - h) / 2 - box[1]), text,
-           font=font, fill=THEME["tray_icon_fg"])
+           font=font, fill=THEME["icon_fg"])
     return img
 
 
@@ -171,10 +241,99 @@ def find_game(include_demo):
         for p in psutil.process_iter(["name", "create_time"]):
             n = (p.info.get("name") or "").lower()
             if n in names:
-                return n, p.info.get("create_time")
+                return n, p.info.get("create_time"), p.pid
     except Exception:
         pass
-    return None, None
+    return None, None, None
+
+
+# ---------------------------------------------------------------------------
+# Read-only process memory access (Windows) for the optional auto score
+# ---------------------------------------------------------------------------
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True) if os.name == "nt" else None
+
+
+class MODULEENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wintypes.DWORD), ("th32ModuleID", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD), ("GlblcntUsage", wintypes.DWORD),
+                ("ProccntUsage", wintypes.DWORD), ("modBaseAddr", ctypes.c_void_p),
+                ("modBaseSize", wintypes.DWORD), ("hModule", wintypes.HMODULE),
+                ("szModule", ctypes.c_wchar * 256), ("szExePath", ctypes.c_wchar * 260)]
+
+
+if _k32 is not None:
+    _k32.OpenProcess.restype = wintypes.HANDLE
+    _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _k32.ReadProcessMemory.restype = wintypes.BOOL
+    _k32.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                       ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+    _k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _k32.Module32FirstW.restype = wintypes.BOOL
+    _k32.Module32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
+
+
+def _module_base(pid):
+    snap = _k32.CreateToolhelp32Snapshot(0x18, pid)  # SNAPMODULE | SNAPMODULE32
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return None
+    try:
+        entry = MODULEENTRY32W()
+        entry.dwSize = ctypes.sizeof(MODULEENTRY32W)
+        if _k32.Module32FirstW(snap, ctypes.byref(entry)):  # first module = the exe
+            return entry.modBaseAddr
+    finally:
+        _k32.CloseHandle(snap)
+    return None
+
+
+class MemReader:
+    def __init__(self, handle, base):
+        self.handle = handle
+        self.base = base
+
+    @classmethod
+    def open(cls, pid):
+        if _k32 is None:
+            return None
+        try:
+            handle = _k32.OpenProcess(0x0010 | 0x0400, False, pid)  # VM_READ | QUERY_INFO
+            if not handle:
+                return None
+            base = _module_base(pid)
+            if not base:
+                _k32.CloseHandle(handle)
+                return None
+            return cls(handle, base)
+        except Exception:
+            return None
+
+    def close(self):
+        try:
+            _k32.CloseHandle(self.handle)
+        except Exception:
+            pass
+
+    def _read(self, addr, size):
+        if addr < 0x10000:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        got = ctypes.c_size_t(0)
+        ok = _k32.ReadProcessMemory(self.handle, ctypes.c_void_p(addr), buf, size,
+                                    ctypes.byref(got))
+        return buf.raw if ok and got.value == size else None
+
+    def read_spec(self, spec):
+        # FIFA 11 is a 32-bit process, so pointers are 4 bytes.
+        addr = self.base + spec["base_offset"]
+        for off in spec["offsets"]:
+            raw = self._read(addr, 4)
+            if raw is None:
+                return None
+            addr = int.from_bytes(raw, "little") + off
+        raw = self._read(addr, spec["size"])
+        return None if raw is None else int.from_bytes(raw, "little")
 
 
 def clean(text, limit=128):
@@ -183,6 +342,26 @@ def clean(text, limit=128):
     if len(text) < 2:
         return None
     return text[:limit]
+
+
+def to_score(value):
+    try:
+        return max(0, min(99, int(str(value).strip())))
+    except ValueError:
+        return 0
+
+
+def build_state(s):
+    # e.g. "BAR 1-0 RMA, 1st Half" / "BAR 1-0 RMA, Extra Time" / "BAR 1-1 RMA, Penalties (4-3)"
+    home = (s["home_team"] or "").strip().upper()[:6] or "HOME"
+    away = (s["away_team"] or "").strip().upper()[:6] or "AWAY"
+    text = f"{home} {to_score(s['home_score'])}-{to_score(s['away_score'])} {away}"
+    period = (s["period"] or "").strip()
+    if period == "Penalties":
+        text += f", Penalties ({to_score(s['pen_home'])}-{to_score(s['pen_away'])})"
+    elif period:
+        text += f", {period}"
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +377,8 @@ class RPCWorker(threading.Thread):
         self.dirty = threading.Event()
         self.status = "Disconnected"
         self.detail = ""
+        self.live_score = None
+        self.score_note = ""
 
     def set_settings(self, settings):
         with self.lock:
@@ -221,6 +402,9 @@ class RPCWorker(threading.Thread):
         start_ts = None
         last_push = 0.0
         last_try = 0.0
+        specs = load_memory_specs()
+        mem = None
+        mem_pid = None
 
         def close_rpc():
             nonlocal rpc, rpc_client
@@ -243,14 +427,46 @@ class RPCWorker(threading.Thread):
             force = self.dirty.is_set()
             self.dirty.clear()
 
-            if s["auto_detect"]:
-                proc_name, ctime = find_game(s["include_demo"])
-                running = proc_name is not None
-            else:
-                proc_name, ctime, running = None, None, True
+            if force:
+                specs = load_memory_specs()
+
+            proc_name, ctime, pid = None, None, None
+            if s["auto_detect"] or s["auto_score"]:
+                proc_name, ctime, pid = find_game(s["include_demo"])
+            running = (proc_name is not None) if s["auto_detect"] else True
 
             now = time.time()
             active = enabled and running
+
+            # Optional: read the score straight from the game's memory
+            self.score_note = ""
+            in_match = None
+            if s["auto_score"] and active:
+                if pid != mem_pid:
+                    if mem is not None:
+                        mem.close()
+                    mem = MemReader.open(pid) if pid else None
+                    mem_pid = pid
+                if mem is not None and specs.get("in_match"):
+                    v = mem.read_spec(specs["in_match"])
+                    in_match = None if v is None else bool(v)
+                if not (specs.get("home_score") and specs.get("away_score")):
+                    self.score_note = "Auto score: addresses not set"
+                elif mem is None:
+                    self.score_note = "Auto score: cannot open game"
+                else:
+                    h = mem.read_spec(specs["home_score"])
+                    a = mem.read_spec(specs["away_score"])
+                    if h is None or a is None or not (0 <= h <= 99 and 0 <= a <= 99):
+                        self.score_note = "Auto score: read failed"
+                    else:
+                        s["home_score"], s["away_score"] = str(h), str(a)
+                        self.score_note = "Auto score: on"
+                        if (h, a) != self.live_score:
+                            self.live_score = (h, a)
+                            force = True
+            else:
+                self.live_score = None
 
             if not active:
                 close_rpc()
@@ -280,9 +496,13 @@ class RPCWorker(threading.Thread):
 
                 if rpc is not None:
                     if force or now - last_push >= 15:
+                        details_text = s["details"]
+                        state_text = build_state(s) if s["match_mode"] else s["state"]
+                        if s["auto_menu"] and in_match is False:
+                            details_text, state_text = "Main Menu", "Browsing menus"
                         kwargs = {
-                            "details":     clean(s["details"]),
-                            "state":       clean(s["state"]),
+                            "details":     clean(details_text),
+                            "state":       clean(state_text),
                             "large_image": clean(s["large_image"]),
                             "large_text":  clean(s["large_text"]),
                             "small_image": clean(s["small_image"]),
@@ -296,16 +516,19 @@ class RPCWorker(threading.Thread):
                             rpc.update(**kwargs)
                             last_push = now
                             self.status = "Connected"
-                            self.detail = proc_name or "Manual mode"
+                            self.detail = (proc_name or "Manual mode") + (
+                                f" | {self.score_note}" if self.score_note else "")
                         except Exception:
                             close_rpc()
                             self.status, self.detail = "Disconnected", "Lost connection to Discord"
                     elif self.status != "Connected":
                         self.status = "Connected"
 
-            self.dirty.wait(timeout=1.5)
+            self.dirty.wait(timeout=1.0 if s["auto_score"] else 1.5)
 
         close_rpc()
+        if mem is not None:
+            mem.close()
         try:
             loop.close()
         except Exception:
@@ -324,9 +547,9 @@ class App:
             pass
 
         self.settings = load_settings()
-        self.actions = queue.Queue()
         self._debounce = None
         self._quitting = False
+        self._last_live = None
 
         self.worker = RPCWorker(self.settings, self.settings["presence_enabled"])
 
@@ -353,17 +576,15 @@ class App:
         h = THEME["window_height"] or self.root.winfo_reqheight()
         self.root.geometry(f"{THEME['window_width']}x{h}")
 
-        self.root.protocol("WM_DELETE_WINDOW", self.hide)
-        self.root.bind("<Unmap>", self.on_unmap)
+        self.root.protocol("WM_DELETE_WINDOW", self.quit)
 
-        self.setup_tray()
         self.worker.start()
 
         for var in self.vars.values():
             var.trace_add("write", self.on_change)
 
         if self.settings["start_minimized"]:
-            self.root.withdraw()
+            self.root.after(100, self.root.iconify)  # stays on the taskbar
 
         self.poll()
 
@@ -419,6 +640,85 @@ class App:
                        selectcolor=THEME["surface"], bd=0, highlightthickness=0,
                        anchor="w").grid(row=row, column=0, columnspan=2, sticky="w")
 
+    def entry_kwargs(self, **extra):
+        kw = dict(font=self.font, relief="flat", bd=0, bg=THEME["surface"], fg=THEME["text"],
+                  insertbackground=THEME["text"], highlightthickness=1,
+                  highlightbackground=THEME["border"], highlightcolor=THEME["border_focus"])
+        kw.update(extra)
+        return kw
+
+    def score_controls(self, frame, var):
+        tk.Entry(frame, textvariable=var, width=3, justify="center",
+                 **self.entry_kwargs()).pack(side="left", ipady=4, padx=(6, 0))
+
+        def step(delta):
+            self.vars_set(var, to_score(var.get()) + delta)
+
+        minus = self.button(frame, "-", lambda: step(-1), False)
+        minus.configure(width=2)
+        minus.pack(side="left", fill="y", padx=(4, 0))
+        plus = self.button(frame, "+", lambda: step(1), False)
+        plus.configure(width=2)
+        plus.pack(side="left", fill="y", padx=(4, 0))
+
+    @staticmethod
+    def vars_set(var, value):
+        var.set(str(max(0, min(99, value))))
+
+    def side(self, parent, label, team_key, score_key, row, col):
+        pad_r = 6 if col == 0 else 0
+        pad_l = 6 if col == 1 else 0
+        tk.Label(parent, text=label, bg=THEME["surface"], fg=THEME["text"],
+                 font=self.font, anchor="w").grid(row=row, column=col, sticky="w",
+                                                  padx=(pad_l, pad_r))
+        fr = tk.Frame(parent, bg=THEME["surface"])
+        fr.grid(row=row + 1, column=col, sticky="ew", padx=(pad_l, pad_r), pady=(2, 8))
+        tk.Entry(fr, textvariable=self.make_var(team_key), width=6,
+                 **self.entry_kwargs()).pack(side="left", ipady=4)
+        self.score_controls(fr, self.make_var(score_key))
+
+    def stepper(self, parent, label, key, row, col):
+        pad_r = 6 if col == 0 else 0
+        pad_l = 6 if col == 1 else 0
+        lab = tk.Label(parent, text=label, bg=THEME["surface"], fg=THEME["text"],
+                       font=self.font, anchor="w")
+        lab.grid(row=row, column=col, sticky="w", padx=(pad_l, pad_r))
+        fr = tk.Frame(parent, bg=THEME["surface"])
+        fr.grid(row=row + 1, column=col, sticky="w", padx=(pad_l, pad_r), pady=(2, 8))
+        self.score_controls(fr, self.make_var(key))
+        return [lab, fr]
+
+    def period_menu(self, parent):
+        om = tk.OptionMenu(parent, self.make_var("period"), *CONFIG["PERIODS"])
+        om.configure(font=self.font, relief="flat", bd=0, bg=THEME["surface"],
+                     fg=THEME["text"], activebackground=THEME["button2_hover"],
+                     activeforeground=THEME["text"], highlightthickness=1,
+                     highlightbackground=THEME["border"], anchor="w")
+        om["menu"].configure(font=self.font, bg=THEME["surface"], fg=THEME["text"],
+                             activebackground=THEME["button_bg"],
+                             activeforeground=THEME["button_fg"], bd=0, relief="flat")
+        return om
+
+    def next_period(self):
+        periods = CONFIG["PERIODS"]
+        cur = self.vars["period"].get()
+        idx = periods.index(cur) if cur in periods else -1
+        self.vars["period"].set(periods[(idx + 1) % len(periods)])
+
+    def refresh_pens(self, *_):
+        show = self.vars["period"].get() == "Penalties"
+        for w in self.pen_widgets:
+            if show:
+                w.grid()
+            else:
+                w.grid_remove()
+        self.fit_height()
+
+    def fit_height(self):
+        self.root.update_idletasks()
+        h = THEME["window_height"] or self.root.winfo_reqheight()
+        self.root.geometry(f"{THEME['window_width']}x{h}")
+
     def button(self, parent, text, command, primary):
         bg = THEME["button_bg"] if primary else THEME["button2_bg"]
         fg = THEME["button_fg"] if primary else THEME["button2_fg"]
@@ -466,7 +766,26 @@ class App:
         # Text
         s = self.section("Presence text")
         self.entry(s, "Details", "details", 1)
-        self.entry(s, "State", "state", 3)
+        self.entry(s, "State (used when scoreboard is off)", "state", 3)
+
+        # Match scoreboard
+        s = self.section("Match scoreboard")
+        self.check(s, "Use scoreboard for State", "match_mode", 1)
+        self.side(s, "Home team / score", "home_team", "home_score", 2, 0)
+        self.side(s, "Away team / score", "away_team", "away_score", 2, 1)
+        tk.Label(s, text="Period", bg=THEME["surface"], fg=THEME["text"],
+                 font=self.font, anchor="w").grid(row=4, column=0, columnspan=2, sticky="w")
+        pf = tk.Frame(s, bg=THEME["surface"])
+        pf.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 8))
+        pf.columnconfigure(0, weight=1)
+        self.period_menu(pf).grid(row=0, column=0, sticky="ew", ipady=2)
+        self.button(pf, "Next period", self.next_period, False).grid(
+            row=0, column=1, padx=(6, 0), ipady=2)
+        self.pen_widgets = []
+        self.pen_widgets += self.stepper(s, "Penalties (home)", "pen_home", 6, 0)
+        self.pen_widgets += self.stepper(s, "Penalties (away)", "pen_away", 6, 1)
+        self.vars["period"].trace_add("write", self.refresh_pens)
+        self.refresh_pens()
 
         # Images
         s = self.section("Images")
@@ -478,7 +797,9 @@ class App:
         # Options
         s = self.section("Options")
         self.check(s, "Show Playtime Timer", "show_timer", 1)
-        self.check(s, "Start Minimized to Tray", "start_minimized", 2)
+        self.check(s, "Start Minimized", "start_minimized", 2)
+        self.check(s, "Auto-read score from game memory", "auto_score", 3)
+        self.check(s, "Show Main Menu automatically (needs menu address)", "auto_menu", 4)
 
         # Buttons
         bar = tk.Frame(self.body, bg=THEME["bg"])
@@ -489,6 +810,7 @@ class App:
             row=0, column=0, sticky="ew", ipady=5, padx=(0, 4))
         self.button(bar, "Disconnect", self.disconnect_clicked, False).grid(
             row=0, column=1, sticky="ew", ipady=5, padx=(4, 0))
+        self.button(self.body, "Quit", self.quit, False).pack(fill="x", pady=(8, 0), ipady=4)
 
     # ---- settings ---------------------------------------------------------
     def collect(self):
@@ -510,47 +832,13 @@ class App:
     def connect_clicked(self):
         self.worker.set_enabled(True)
         self.apply()
-        self.update_tray_menu()
 
     def disconnect_clicked(self):
         self.worker.set_enabled(False)
         self.apply()
-        self.update_tray_menu()
 
-    # ---- window / tray ----------------------------------------------------
-    def setup_tray(self):
-        menu = pystray.Menu(
-            pystray.MenuItem("Open Settings", lambda i, it: self.actions.put("show"), default=True),
-            pystray.MenuItem("Toggle Presence (On/Off)", lambda i, it: self.actions.put("toggle"),
-                             checked=lambda item: self.worker.enabled),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Quit", lambda i, it: self.actions.put("quit")),
-        )
-        self.tray = pystray.Icon("fifa11_rpc", self.icon_image, THEME["window_title"], menu)
-        self.tray.run_detached()
-
-    def update_tray_menu(self):
-        try:
-            self.tray.update_menu()
-        except Exception:
-            pass
-
-    def on_unmap(self, event):
-        if event.widget is self.root and self.root.state() == "iconic":
-            self.root.after(0, self.hide)
-
-    def hide(self):
-        self.apply()
-        self.root.withdraw()
-
-    def show(self):
-        self.root.deiconify()
-        self.root.state("normal")
-        self.root.lift()
-        self.root.attributes("-topmost", True)
-        self.root.after(150, lambda: self.root.attributes("-topmost", False))
-        self.root.focus_force()
-
+    # ---- window -----------------------------------------------------------
+    # Minimize sends the window to the taskbar. Closing (X) or Quit exits the app.
     def quit(self):
         if self._quitting:
             return
@@ -560,27 +848,19 @@ class App:
         except Exception:
             pass
         self.worker.shutdown()
-        try:
-            self.tray.stop()
-        except Exception:
-            pass
         self.root.destroy()
 
     def poll(self):
-        try:
-            while True:
-                action = self.actions.get_nowait()
-                if action == "show":
-                    self.show()
-                elif action == "toggle":
-                    self.worker.set_enabled(not self.worker.enabled)
-                    self.apply()
-                    self.update_tray_menu()
-                elif action == "quit":
-                    self.quit()
-                    return
-        except queue.Empty:
-            pass
+        if self._quitting:
+            return
+
+        live = self.worker.live_score
+        if live and live != self._last_live:
+            self._last_live = live
+            self.vars["home_score"].set(str(live[0]))
+            self.vars["away_score"].set(str(live[1]))
+        elif live is None:
+            self._last_live = None
 
         status = self.worker.status
         color = {"Connected": THEME["status_ok"],
