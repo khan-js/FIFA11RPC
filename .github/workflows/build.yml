@@ -31,6 +31,12 @@ jobs:
       - name: Build exe
         run: pyinstaller --onefile --windowed --name "${{ env.APP_NAME }}" ${{ env.SCRIPT }}
 
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}
+          path: dist/${{ env.APP_NAME }}.exe
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
