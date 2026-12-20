@@ -1,0 +1,82 @@
+name: Build FIFA11-RPC
+
+on:
+  push:
+    tags: ["v*"]          # tag a release, e.g. v1.0.0
+  workflow_dispatch:       # or run manually from the Actions tab
+
+permissions:
+  contents: write          # needed to create GitHub Releases
+
+env:
+  APP_NAME: FIFA11-RPC
+  SCRIPT: fifa11_rpc.py
+  # Discord webhook upload limit in bytes (10 MiB on servers without boosts).
+  # Raise it if your server is boosted.
+  DISCORD_MAX_BYTES: "10485760"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install pypresence psutil pystray pillow pyinstaller
+
+      - name: Build exe
+        run: pyinstaller --onefile --windowed --name "${{ env.APP_NAME }}" ${{ env.SCRIPT }}
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}
+          path: dist/${{ env.APP_NAME }}.exe
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/${{ env.APP_NAME }}.exe
+
+      - name: Post exe to Discord
+        shell: bash
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          REF_NAME: ${{ github.ref_name }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            echo "DISCORD_WEBHOOK_URL secret not set - skipping Discord upload."
+            exit 0
+          fi
+
+          FILE="dist/${APP_NAME}.exe"
+          SIZE=$(stat -c%s "$FILE")
+
+          if [ "$IS_TAG" = "true" ]; then
+            LINK="$REPO_URL/releases/tag/$REF_NAME"
+            TITLE="${APP_NAME} ${REF_NAME}"
+          else
+            LINK="$REPO_URL/actions/runs/$RUN_ID"
+            TITLE="${APP_NAME} build ${RUN_ID}"
+          fi
+
+          if [ "$SIZE" -le "$DISCORD_MAX_BYTES" ]; then
+            curl -sS -f \
+              -F "payload_json={\"content\":\"New build: ${TITLE}\"}" \
+              -F "file=@${FILE}" \
+              "$WEBHOOK"
+          else
+            MB=$((SIZE / 1048576))
+            curl -sS -f -H "Content-Type: application/json" \
+              -d "{\"content\":\"New build: ${TITLE} (${MB} MB, too large to attach) ${LINK}\"}" \
+              "$WEBHOOK"
+          fi
