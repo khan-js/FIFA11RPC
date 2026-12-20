@@ -125,6 +125,7 @@ DEFAULTS = {
     "match_mode":       True,
     "auto_score":       False,
     "auto_menu":        True,
+    "simple_mode":      True,
     "home_team":        CONFIG["HOME_TEAM"],
     "away_team":        CONFIG["AWAY_TEAM"],
     "home_score":       "0",
@@ -150,6 +151,14 @@ def load_settings():
                 data[k] = saved[k]
     except (OSError, ValueError):
         pass
+    # Always fully automatic: only show presence while FIFA 11 is running,
+    # and show just "FIFA 11". Saved values for these are ignored.
+    data.update({
+        "auto_detect":      True,
+        "include_demo":     True,
+        "simple_mode":      True,
+        "presence_enabled": True,
+    })
     return data
 
 
@@ -500,6 +509,8 @@ class RPCWorker(threading.Thread):
                         state_text = build_state(s) if s["match_mode"] else s["state"]
                         if s["auto_menu"] and in_match is False:
                             details_text, state_text = "Main Menu", "Browsing menus"
+                        if s["simple_mode"]:
+                            details_text, state_text = "FIFA 11", None
                         kwargs = {
                             "details":     clean(details_text),
                             "state":       clean(state_text),
@@ -800,6 +811,7 @@ class App:
         self.check(s, "Start Minimized", "start_minimized", 2)
         self.check(s, "Auto-read score from game memory", "auto_score", 3)
         self.check(s, "Show Main Menu automatically (needs menu address)", "auto_menu", 4)
+        self.check(s, "Show only 'FIFA 11' on Discord", "simple_mode", 5)
 
         # Buttons
         bar = tk.Frame(self.body, bg=THEME["bg"])
